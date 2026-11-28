@@ -1,0 +1,67 @@
+name: V65 static HTTPS integrity (read-only, no browser)
+on:
+  push:
+    branches: [verify/v65-static-https-integrity]
+    paths: ['.github/workflows/v65-static-https.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Validate public DNS, pinned TLS, HTTP response and byte-exact preview
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, urllib.parse, subprocess, tempfile, pathlib, hashlib, re, time
+          host = 'omnipilot-fixture.glam-lingerie.com'
+          alias = 'dorjandg.github.io.'
+          allowed = {'185.199.108.153','185.199.109.153','185.199.110.153','185.199.111.153'}
+          url = 'https://dns.google/resolve?' + urllib.parse.urlencode({'name': host, 'type':'A'})
+          with urllib.request.urlopen(url, timeout=10) as r:
+              d = json.load(r)
+          assert d['Status'] == 0 and d['TC'] is False
+          assert d['Question'] == [{'name':host+'.','type':1}]
+          records = d['Answer']
+          cs = [x for x in records if x['type']==5]
+          aa = [x for x in records if x['type']==1]
+          assert len(cs)==1 and 1<=len(aa)<=4 and len(records)==len(aa)+1
+          assert cs[0]['name']==host+'.' and cs[0]['data']==alias
+          assert all(isinstance(x['TTL'],int) and 0<x['TTL']<=86400 for x in records)
+          pins = sorted(x['data'] for x in aa)
+          assert len(pins)==len(set(pins)) and all(x['name']==alias for x in aa) and set(pins)<=allowed
+          pin = pins[0]
+          print('DNS_VERIFIED',json.dumps({'cname':alias,'pins':pins,'selected':pin,'ttl':min(x['TTL'] for x in records)}),flush=True)
+          rows = [
+              ('/v65/',533,'c3530dd71b864c93f7123f0dec2917d376e2b2a70079f02ca0430aae26f8d5cc',{'text/html'}),
+              ('/v65/fixture.css',187,'12cae1f791dad30ccb209c22d0678cd8f3d3ede17e0fcbffa901ab7ab9b26114',{'text/css'}),
+              ('/v65/fixture.js',411,'6143b4e971f4d35019fc3c81a71e4344c5bc27344c29ad565da9c7ff6a1076aa',{'text/javascript','application/javascript'})]
+          forbidden = {'set-cookie','set-cookie2','location','content-range','www-authenticate','proxy-authenticate','refresh','clear-site-data','link','content-disposition'}
+          with tempfile.TemporaryDirectory() as tmp:
+              for path,n,expected,mimes in rows:
+                  body = pathlib.Path(tmp)/'body'
+                  headers = pathlib.Path(tmp)/'headers'
+                  cmd = ['curl','--noproxy','*','--proto','=https','--http1.1','--tlsv1.2','--connect-timeout','5','--max-time','12','--max-filesize','32768','--silent','--show-error','--fail','--resolve',host+':443:'+pin,'-H','Accept-Encoding: identity','-D',str(headers),'-o',str(body),'-w','%{http_code} %{ssl_verify_result} %{remote_ip}','https://'+host+path]
+                  result = subprocess.run(cmd,check=True,capture_output=True,text=True).stdout.split()
+                  assert result==['200','0',pin], result
+                  raw=headers.read_bytes()
+                  assert len(raw)<=16384
+                  lines=raw.decode('iso-8859-1').splitlines()
+                  assert re.fullmatch(r'HTTP/1\.[01] 200(?: .*)?',lines[0])
+                  h={}
+                  for line in lines[1:]:
+                      if not line: continue
+                      k,v=line.split(':',1); k=k.lower()
+                      assert k not in forbidden, k
+                      if k in {'content-type','content-length','transfer-encoding','content-encoding','connection'}: assert k not in h, k
+                      h[k]=v.strip()
+                  assert h.get('connection','close').lower() in {'close','keep-alive'}
+                  assert h.get('content-encoding','identity').lower()=='identity'
+                  mime=re.fullmatch(r'([a-z]+/[a-z]+)(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*utf-8)?',h.get('content-type',''),re.I)
+                  assert mime and mime[1].lower() in mimes
+                  data=body.read_bytes()
+                  digest=hashlib.sha256(data).hexdigest()
+                  print('RESOURCE',json.dumps({'path':path,'status':200,'tlsVerify':0,'remoteIP':pin,'bytes':len(data),'sha256':digest,'mime':h['content-type'],'forbiddenHeaders':False}),flush=True)
+                  assert len(data)==n and digest==expected
+          print('V65_STATIC_HTTPS_INTEGRITY_PASS',flush=True)
+          PY
